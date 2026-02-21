@@ -4,33 +4,64 @@ import json
 import urllib.request
 import gdown
 import argparse
+import shutil
+import subprocess
+import sys
 
 
 ###### common setup utils ##############
 
+def require_conda() -> str:
+    conda_exe = shutil.which("conda")
+    if conda_exe:
+        return conda_exe
+
+    raise RuntimeError(
+        "Conda was not found on your PATH. This setup script relies on conda to create and run the "
+        "dependency environments.\n\n"
+        "Fix: install Miniconda/Anaconda, then open a NEW terminal where `conda` works (e.g. Anaconda Prompt), "
+        "or add conda to PATH and restart your terminal.\n"
+        "Quick check: run `conda --version` successfully, then re-run this script."
+    )
+
+
+def _run_conda(args: list[str]) -> subprocess.CompletedProcess:
+    conda_exe = require_conda()
+    return subprocess.run([conda_exe, *args], capture_output=True, text=True)
+
 def make_conda_env(env_name, libs=""):
-    os.system(f"conda create -n {env_name} -y "+libs)
+    require_conda()
+    os.system(f"conda create -n {env_name} -y " + libs)
 
 def activate_conda_env(env_name):
+    require_conda()
     os.system(f"conda activate {env_name}")
 
 def deactivate_conda_env(env_name):
-    os.system(f"conda deactivate")
+    require_conda()
+    os.system("conda deactivate")
 
 def conda_pyrun(env_name, exec_file, args):
-    os.system(f"conda run -n {env_name} --live-stream python3 \"{exec_file}\" '{json.dumps(dict(vars(args)))}'")
+    require_conda()
+    # `python` is more portable than `python3` inside conda envs (especially on Windows).
+    os.system(
+        f"conda run -n {env_name} --live-stream python \"{exec_file}\" '{json.dumps(dict(vars(args)))}'"
+    )
 
 
 def get_conda_envs():
-    stream = os.popen("conda env list")
-    output = stream.read()
-    a = output.split()
-    a.remove("*")
-    a.remove("#")
-    a.remove("#")
-    a.remove("conda")
-    a.remove("environments:")
-    return a[::2]
+    cp = _run_conda(["env", "list", "--json"])
+    if cp.returncode != 0:
+        raise RuntimeError(
+            "Failed to run `conda env list --json`.\n"
+            f"stdout:\n{cp.stdout}\n\n"
+            f"stderr:\n{cp.stderr}"
+        )
+
+    data = json.loads(cp.stdout or "{}")
+    env_paths = data.get("envs", [])
+    # Convert env paths to env names (base folder name).
+    return [os.path.basename(p.rstrip("\\/")) for p in env_paths]
 ###########################################
 
 
@@ -72,23 +103,26 @@ def setup_pose(root):
     repo_name = "ViTPose"
     src_url   = "https://github.com/ViTAE-Transformer/ViTPose.git"
     rep_path  = "./pose"
-    os.chdir(root)
-
-    if not repo_name in os.listdir(rep_path):
-       # clone source repo
+    cwd = os.getcwd()
+    try:
         os.chdir(root)
-        os.system(f"git clone --recurse-submodules {src_url} {os.path.join(rep_path,repo_name)}")
 
-    os.chdir(root)
-    if not env_name in get_conda_envs():
-        make_conda_env(env_name, libs="python=3.8")
+        if not repo_name in os.listdir(rep_path):
+           # clone source repo
+            os.system(f"git clone --recurse-submodules {src_url} {os.path.join(rep_path,repo_name)}")
 
-        os.system(f"conda run --live-stream -n {env_name} conda install --name {env_name} pip")
-        os.system(f"conda run --live-stream -n {env_name} pip install  mmcv-full==1.4.8 -f https://download.openmmlab.com/mmcv/dist/cu111/torch1.9.0/index.html")
+        os.chdir(root)
+        if not env_name in get_conda_envs():
+            make_conda_env(env_name, libs="python=3.8")
 
-        os.chdir(os.path.join(root, rep_path, "ViTPose"))
-        os.system(f"conda run --live-stream -n {env_name} pip install -v -e .")
-        os.system(f"conda run --live-stream -n {env_name} pip install timm==0.4.9 einops")
+            os.system(f"conda run --live-stream -n {env_name} conda install --name {env_name} pip")
+            os.system(f"conda run --live-stream -n {env_name} pip install  mmcv-full==1.4.8 -f https://download.openmmlab.com/mmcv/dist/cu111/torch1.9.0/index.html")
+
+            os.chdir(os.path.join(root, rep_path, "ViTPose"))
+            os.system(f"conda run --live-stream -n {env_name} pip install -v -e .")
+            os.system(f"conda run --live-stream -n {env_name} pip install timm==0.4.9 einops")
+    finally:
+        os.chdir(cwd)
 
 
 # clone and install str
@@ -116,13 +150,13 @@ def setup_str(root):
 
 def download_models_common(root_dir):
     repo_name = "ViTPose"
-    rep_path = "./pose"
+    rep_path = "pose"
 
     url = cfg.dataset['SoccerNet']['pose_model_url']
-    models_folder_path = os.path.join(rep_path, repo_name, "checkpoints")
-    if not os.path.exists(models_folder_path):
-        os.system(f"mkdir {models_folder_path}")
-    save_path = os.path.join(rep_path, "ViTPose", "checkpoints", "vitpose-h.pth")
+    models_folder_path = os.path.join(root_dir, rep_path, repo_name, "checkpoints")
+    os.makedirs(models_folder_path, exist_ok=True)
+
+    save_path = os.path.join(models_folder_path, "vitpose-h.pth")
     if not os.path.isfile(save_path):
         gdown.download(url, save_path)
 
@@ -153,6 +187,13 @@ if __name__ == '__main__':
     parser.add_argument('dataset', default='all', help="Options: all, SoccerNet, Hockey")
 
     args = parser.parse_args()
+
+    # Fail fast with a clear message if conda isn't available.
+    try:
+        require_conda()
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        raise SystemExit(2)
 
     root_dir = os.getcwd()
 
